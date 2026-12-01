@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IBA DAT Viewer</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--tx:#1d2330;--mut:#6b7385;--bd:#d8dce5;--ac:#1f5fbf;--ac2:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#161a22;--card:#212733;--tx:#e8ebf2;--mut:#9aa3b5;--bd:#363e50;--ac:#5b9bf0;--ac2:#0b1220}}
+*{box-sizing:border-box}body{margin:0;font:14px system-ui,Segoe UI,Arial,sans-serif;background:var(--bg);color:var(--tx)}
+button,input,select{font:inherit;color:var(--tx);background:var(--card);border:1px solid var(--bd);border-radius:6px;padding:6px 10px}
+button{cursor:pointer}button.p{background:var(--ac);color:var(--ac2);border-color:var(--ac)}
+#login{max-width:340px;margin:12vh auto;background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:24px}
+#login input{width:100%;margin:6px 0 12px}#err{color:#c0392b;min-height:18px;font-size:13px}
+#app{display:none;height:100vh;display:none}#app.on{display:flex}
+#side{width:340px;padding:12px;border-right:1px solid var(--bd);display:flex;flex-direction:column;gap:8px;overflow:hidden}
+#main{flex:1;padding:12px;display:flex;flex-direction:column;gap:8px;min-width:0}
+#list{flex:1;overflow:auto;border:1px solid var(--bd);border-radius:6px;background:var(--card)}
+#list label{display:block;padding:3px 8px;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+#list label:hover{background:var(--bg)}
+.row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.mut{color:var(--mut);font-size:12px}
+#cv{flex:1;width:100%;min-height:200px;border:1px solid var(--bd);border-radius:6px;background:var(--card)}
+@media(max-width:800px){#app.on{flex-direction:column;height:auto}#side{width:auto;border:0}#list{max-height:240px}}
+</style></head><body>
+<div id="login">
+<h2 style="margin:0 0 4px">IBA DAT Viewer</h2><div class="mut" style="margin-bottom:14px">Sign in to continue</div>
+<label>User ID<input id="u" autocomplete="username"></label>
+<label>Password<input id="pw" type="password" autocomplete="current-password"></label>
+<div id="err"></div><button class="p" id="go" style="width:100%">Sign in</button>
+</div>
+
+<div id="app">
+<div id="side">
+<div class="row"><b>IBA DAT Viewer</b><span style="flex:1"></span><button id="out">Sign out</button></div>
+<input type="file" id="fi" accept=".dat" multiple>
+<div class="mut" id="info">No files loaded</div>
+<input id="q" placeholder="Search channels">
+<div class="row"><button id="all">Select all shown</button><button id="clr">Clear</button></div>
+<div id="list"></div>
+<div class="row"><select id="ps" style="flex:1"></select><button id="pa">Apply</button><button id="pv">Save</button><button id="pd">Del</button></div>
+</div>
+<div id="main">
+<div class="row"><button class="p" id="plot">Preview plot</button><button id="asx" title="Fit the full time range">Autoscale X</button><button id="asy" title="Fit each channel to the visible data">Autoscale Y</button><span style="flex:1"></span>
+<select id="rs" title="Sampling"><option value="0">Original sampling</option><option value="1">1 second</option><option value="10">10 seconds</option><option value="60">1 minute</option><option value="300">5 minutes</option><option value="900">15 minutes</option><option value="3600">1 hour</option></select><select id="ag" title="Method per interval"><option value="avg">Average</option><option value="min">Min</option><option value="max">Max</option><option value="first">First</option><option value="last">Last</option></select><select id="mode"><option value="m">Merge all files</option><option value="s">Keep files separate</option></select>
+<select id="fmt"><option value="x">Excel (.xlsx)</option><option value="c">CSV (.csv)</option></select>
+<button class="p" id="exp">Export</button></div>
+<canvas id="cv"></canvas><div class="mut">Mouse wheel: zoom time · Shift + wheel: zoom a channel’s vertical axis · Drag: pan · Double-click: reset</div>
+<div class="mut" id="msg"></div>
+</div></div>
+
+<script>
+const $=id=>document.getElementById(id);
+// ---------- LOGIN (client-side gate only; see note in chat) ----------
+const SALT="iba-viewer|", OK=["9455b0305cffd8f7bffd88046c456ae39fb7921487a49ae1ff9bd891a2f55a7b","174988c4c773b744b90dbb3efe9ad87aeaaa139f51fd7c9e7b6d355e36ecd296"];
+async function sha(s){const b=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(s));
+ return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,"0")).join("")}
+async function login(){
+ try{const h=await sha(SALT+$("u").value.trim().toLowerCase()+"|"+$("pw").value);
+  if(OK.includes(h)){sessionStorage.setItem("ibaok","1");show()}else $("err").textContent="Incorrect User ID or password."}
+ catch(e){$("err").textContent="Browser blocked secure hashing; open in Chrome or Edge."}}
+function show(){$("login").style.display="none";$("app").classList.add("on");refreshPresets()}
+$("go").onclick=login;$("pw").onkeydown=e=>{if(e.key==="Enter")login()};$("u").onkeydown=e=>{if(e.key==="Enter")$("pw").focus()};
+$("out").onclick=()=>{sessionStorage.clear();location.reload()};
+try{if(sessionStorage.getItem("ibaok"))show()}catch(e){}
+
+// ---------- PARSER (port of the open-source iba_py decoder) ----------
+//PARSER_START
+function decadr(hex){let b=BigInt("0x"+hex),B=[];for(let i=0;i<8;i++){B.push(Number(b&255n));b>>=8n}
+ return (B[6]^B[0])|((B[5]^B[4]^B[3])<<8)|((B[7]^B[1])<<16)}
+function parseDat(buf){
+ const dv=new DataView(buf),u8=new Uint8Array(buf);
+ const off=dv.getUint32(8,true);
+ let head="";for(let i=off;i<u8.length;i++)head+=String.fromCharCode(u8[i]);
+ const st=/starttime:(\d+)\.(\d+)\.(\d+) (\d+):(\d+):(\d+)/.exec(head);
+ if(!st)throw new Error("Header not recognised (not a supported .dat layout)");
+ const start=new Date(+st[3],+st[2]-1,+st[1],+st[4],+st[5],+st[6]).getTime();
+ const clk=parseFloat(/\r\nclk:([^\r\n]+)/.exec(head)[1]);
+ const dec=s=>new TextDecoder().decode(Uint8Array.from(s,c=>c.charCodeAt(0)));
+ const ch=[],parts=head.split("\r\nname:").slice(1);
+ for(const p of parts){
+  const name=dec(p.split("\r\n")[0]);
+  const dig=p.includes("\r\ndigchannel:");
+  const m=/channel_offset:O([0-9a-fA-F]+)/.exec(p);if(!m)continue;
+  let nxt=decadr(m[1].padStart(16,"0")),vals=[];
+  while(nxt){
+   const n=dv.getUint16(nxt,true);const nx=dv.getUint32(nxt+2,true);let q=nxt+6;
+   for(let i=0;i<n;i++){const c=dv.getUint8(q++);let v;
+    if(dig){v=dv.getUint8(q++)===0xC0?1:0}else{v=dv.getFloat32(q,true);q+=4}
+    for(let k=0;k<c;k++)vals.push(v)}
+   nxt=nx}
+  ch.push([name,vals])}
+ const L=ch.map(c=>c[1].length),cnt={};L.forEach(x=>cnt[x]=(cnt[x]||0)+1);
+ let n=0,best=-1;for(const k in cnt){if(cnt[k]>best||(cnt[k]===best&&+k<n)){best=cnt[k];n=+k}}
+ const data={},adj=[];
+ for(const [name,v] of ch){let a=new Float64Array(n).fill(NaN);
+  if(v.length!==n)adj.push(name);for(let i=0;i<Math.min(n,v.length);i++)a[i]=v[i];data[name]=a}
+ return{start,clk,n,data,adj}}
+//PARSER_END
+
+// ---------- STATE ----------
+let files=[],chans=[],sel=new Set(),shown=[];
+$("fi").onchange=async e=>{
+ const out=[],notes=[];
+ for(const f of e.target.files){try{const r=parseDat(await f.arrayBuffer());r.name=f.name;out.push(r);
+   if(r.adj.length)notes.push(f.name+": "+r.adj.length+" channel(s) trimmed/padded")}
+  catch(x){notes.push(f.name+": FAILED - "+x.message)}}
+ out.sort((a,b)=>a.start-b.start);files=out;
+ const seen=new Set();out.forEach(f=>Object.keys(f.data).forEach(c=>seen.add(c)));chans=[...seen];
+ sel=new Set([...sel].filter(c=>seen.has(c)));draw();$("msg").textContent=notes.join(" | ")};
+function info(){const r=files.reduce((s,f)=>s+f.n,0);
+ $("info").textContent=files.length?files.length+" file(s) | "+chans.length+" channels | "+r.toLocaleString()+" rows | "+sel.size+" selected":"No files loaded"}
+function draw(){const q=$("q").value.toLowerCase();shown=chans.filter(c=>c.toLowerCase().includes(q));
+ const L=$("list");L.innerHTML="";
+ shown.slice(0,2000).forEach(c=>{const l=document.createElement("label"),i=document.createElement("input");
+  i.type="checkbox";i.checked=sel.has(c);i.style.marginRight="6px";
+  i.onchange=()=>{i.checked?sel.add(c):sel.delete(c);info()};l.append(i,c);l.title=c;L.append(l)});info()}
+$("q").oninput=draw;
+$("all").onclick=()=>{shown.forEach(c=>sel.add(c));draw()};$("clr").onclick=()=>{sel.clear();draw()};
+const cols=()=>chans.filter(c=>sel.has(c));
+
+// ---------- PRESETS ----------
+const PK="ibaPresets";const gp=()=>{try{return JSON.parse(localStorage.getItem(PK)||"{}")}catch(e){return{}}};
+const sp=p=>{try{localStorage.setItem(PK,JSON.stringify(p))}catch(e){}};
+function refreshPresets(){$("ps").innerHTML=Object.keys(gp()).map(k=>`<option>${k.replace(/</g,"&lt;")}</option>`).join("")}
+$("pv").onclick=()=>{const c=cols();if(!c.length)return alert("Select channels first.");
+ const n=prompt("Preset name:");if(n){const p=gp();p[n]=c;sp(p);refreshPresets();$("ps").value=n}};
+$("pa").onclick=()=>{const c=gp()[$("ps").value];if(c){sel=new Set(c.filter(x=>chans.includes(x)));draw()}};
+$("pd").onclick=()=>{const p=gp();delete p[$("ps").value];sp(p);refreshPresets()};
+
+// ---------- PLOT ----------
+function resample(fl,C,bin,agg){
+ const d0=new Date(fl[0].start).setHours(0,0,0,0),kf=t=>Math.floor((t-d0)/bin);
+ const k0=kf(fl[0].start),k1=kf(Math.max(...fl.map(f=>f.start+(f.n-1)*f.clk*1000))),nb=k1-k0+1;
+ if(nb>3e6)throw new Error("Too many time intervals; choose a longer sampling interval.");
+ const data={};
+ for(const c of C){const acc=new Float64Array(nb).fill(agg==="min"?Infinity:agg==="max"?-Infinity:0),cnt=new Uint32Array(nb);
+  for(const f of fl){const a=f.data[c];if(!a)continue;const dt=f.clk*1000;
+   for(let i=0;i<f.n;i++){const v=a[i];if(v!==v)continue;const k=kf(f.start+i*dt)-k0;
+    if(agg==="avg")acc[k]+=v;else if(agg==="min"){if(v<acc[k])acc[k]=v}else if(agg==="max"){if(v>acc[k])acc[k]=v}
+    else if(agg==="last")acc[k]=v;else if(!cnt[k])acc[k]=v;cnt[k]++}}
+  const o=new Float64Array(nb);for(let k=0;k<nb;k++)o[k]=cnt[k]?(agg==="avg"?acc[k]/cnt[k]:acc[k]):NaN;data[c]=o}
+ return{name:"resampled",start:d0+k0*bin,clk:bin/1000,n:nb,data,adj:[]}}
+function sets(C,merge){const b=+$("rs").value*1000,ag=$("ag").value,g=merge?[files]:files.map(f=>[f]);
+ return b?g.map(x=>[resample(x,C,b,ag)]):g}
+let PV={x0:null,x1:null,y:{}},PL=null;
+function plot(fresh){
+ if(fresh||!PL){
+  const C=cols().slice(0,8);if(!files.length||!C.length)return alert("Load files and select channels first.");
+  let V;try{V=sets(C,true)[0]}catch(e){return alert(e.message)}
+  const t0=V[0].start,t1=Math.max(...V.map(f=>f.start+Math.max(f.n-1,1)*f.clk*1000));
+  PL={C,V,t0,t1,min:Math.min(...V.map(f=>f.clk))*3000}}
+ const{C,V,t0,t1}=PL;
+ const cv=$("cv"),dpr=devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;cv.width=W*dpr;cv.height=H*dpr;
+ const g=cv.getContext("2d");g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,W,H);
+ const cs=getComputedStyle(document.body),tx=cs.color,mut=cs.getPropertyValue("--mut"),bd=cs.getPropertyValue("--bd");
+ const x0=PV.x0??t0,x1=PV.x1??t1,L=110,R=10,T=8,B=24,ph=(H-T-B)/C.length,pw=W-L-R;
+ Object.assign(PL,{L,T,ph,pw,x0,x1,yr:{}});
+ const cm=["#378add","#1d9e75","#d85a30","#9b59b6","#e6a817","#16a085","#c0392b","#7f8c8d"];
+ const rng=(f,a)=>{const dt=f.clk*1000;return[Math.max(0,Math.floor((x0-f.start)/dt)-1),Math.min(a.length-1,Math.ceil((x1-f.start)/dt)+1),dt]};
+ C.forEach((c,k)=>{const y0=T+k*ph;let mn=Infinity,mx=-Infinity;
+  if(PV.y[c])[mn,mx]=PV.y[c];else{
+   V.forEach(f=>{const a=f.data[c];if(!a)return;const[i0,i1]=rng(f,a);for(let i=i0;i<=i1;i++){const v=a[i];if(v<mn)mn=v;if(v>mx)mx=v}});
+   if(!isFinite(mn)){mn=0;mx=1}if(mn===mx){mn-=1;mx+=1}else{const d=(mx-mn)*.05;mn-=d;mx+=d}}
+  PL.yr[c]=[mn,mx];
+  g.strokeStyle=bd;g.lineWidth=1;g.strokeRect(L,y0+2,pw,ph-4);g.fillStyle=tx;g.font="11px sans-serif";g.textAlign="right";
+  g.fillText(c.length>16?c.slice(0,15)+"…":c,L-6,y0+ph/2);g.fillStyle=mut;
+  g.fillText(mx.toPrecision(5),L-6,y0+12);g.fillText(mn.toPrecision(5),L-6,y0+ph-6);
+  g.save();g.beginPath();g.rect(L,y0+2,pw,ph-4);g.clip();
+  g.strokeStyle=g.fillStyle=cm[k%8];g.lineWidth=1.2;g.beginPath();
+  const Y=v=>y0+ph-4-(v-mn)/(mx-mn)*(ph-8);
+  V.forEach(f=>{const a=f.data[c];if(!a)return;const[i0,i1,dt]=rng(f,a),step=Math.max(1,Math.floor((i1-i0+1)/pw/2));let pen=false;
+   for(let i=i0;i<=i1;i+=step){let lo=Infinity,hi=-Infinity;
+    for(let j=i;j<Math.min(i1+1,i+step);j++){const v=a[j];if(v<lo)lo=v;if(v>hi)hi=v}
+    if(!isFinite(lo)){pen=false;continue}const x=L+(f.start+i*dt-x0)/(x1-x0)*pw;
+    if(pen)g.lineTo(x,Y(lo));else{g.moveTo(x,Y(lo));pen=true}
+    if(hi!==lo)g.lineTo(x,Y(hi));
+    if(step===1&&i1-i0<400)g.fillRect(x-1.5,Y(lo)-1.5,3,3)}});
+  g.stroke();g.restore()});
+ g.fillStyle=mut;g.textAlign="center";
+ const tl=ms=>x1-x0<60000?fmtT(ms)+"."+String(Math.round(ms)%1000).padStart(3,"0"):fmtT(ms);
+ for(let i=0;i<=4;i++)g.fillText(tl(x0+(x1-x0)*i/4),L+pw*i/4,H-8)}
+let raf=0;const redraw=()=>{if(!raf)raf=requestAnimationFrame(()=>{raf=0;if(PL)plot()})};
+const reset=()=>{PV={x0:null,x1:null,y:{}}};
+$("plot").onclick=()=>{reset();PL=null;plot(true)};
+$("asx").onclick=()=>{if(!PL)return alert("Click Preview plot first.");PV.x0=PV.x1=null;plot()};
+$("asy").onclick=()=>{if(!PL)return alert("Click Preview plot first.");PV.y={};plot()};
+addEventListener("resize",redraw);
+const cvs=$("cv");cvs.style.cursor="grab";
+cvs.addEventListener("wheel",e=>{if(!PL||e.offsetX<PL.L)return;e.preventDefault();
+ const{L,T,ph,pw,x0,x1,C,t0,t1}=PL,f=e.deltaY<0?0.8:1.25;
+ if(e.shiftKey){const k=Math.floor((e.offsetY-T)/ph),c=C[k];if(!c)return;
+  const[mn,mx]=PL.yr[c],v=mn+(T+k*ph+ph-4-e.offsetY)/(ph-8)*(mx-mn);PV.y[c]=[v-(v-mn)*f,v+(mx-v)*f]}
+ else{const tm=x0+(e.offsetX-L)/pw*(x1-x0);let a=tm-(tm-x0)*f,b=tm+(x1-tm)*f;
+  if(b-a<PL.min)return;
+  if(a<=t0&&b>=t1){PV.x0=PV.x1=null}else{if(a<t0){b+=t0-a;a=t0}if(b>t1){a-=b-t1;b=t1}PV.x0=Math.max(a,t0);PV.x1=Math.min(b,t1)}}
+ redraw()},{passive:false});
+let dr=null;
+cvs.onmousedown=e=>{if(PL&&e.offsetX>=PL.L)dr={x:e.clientX,a:PL.x0,b:PL.x1}};
+addEventListener("mouseup",()=>{dr=null});
+addEventListener("mousemove",e=>{if(!dr||!PL||dr.b-dr.a>=PL.t1-PL.t0)return;
+ let d=-(e.clientX-dr.x)/PL.pw*(dr.b-dr.a),a=dr.a+d,b=dr.b+d;
+ if(a<PL.t0){b+=PL.t0-a;a=PL.t0}if(b>PL.t1){a-=b-PL.t1;b=PL.t1}PV.x0=a;PV.x1=b;redraw()});
+cvs.ondblclick=()=>{if(PL){reset();plot()}};
+
+// ---------- EXPORT ----------
+const pad=n=>String(n).padStart(2,"0");
+const fmtT=ms=>{const d=new Date(ms);return d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate())+" "+pad(d.getHours())+":"+pad(d.getMinutes())+":"+pad(d.getSeconds())};
+const serial=ms=>{const d=new Date(ms);return (Date.UTC(d.getFullYear(),d.getMonth(),d.getDate(),d.getHours(),d.getMinutes(),d.getSeconds())-Date.UTC(1899,11,30))/864e5};
+const esc=s=>String(s).replace(/[&<>"]/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[m]));
+function* rows(fl,C){for(const f of fl){for(let i=0;i<f.n;i++)yield[f.start+Math.round(i*f.clk*1000),C.map(c=>f.data[c]?f.data[c][i]:NaN)]}}
+async function dl(blob,name){
+ try{const d=window.claude&&await claude.use("downloads");if(d){await d.save({filename:name,data:blob});return}}
+ catch(e){if(e&&e.code==="declined")return}
+ const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000)}
+const csvOf=(fl,C)=>{const o=["Time,"+C.map(c=>'"'+c.replace(/"/g,'""')+'"').join(",")];
+ for(const[t,v]of rows(fl,C))o.push(fmtT(t)+","+v.map(x=>isNaN(x)?"":x).join(","));return o.join("\r\n")};
+const colL=i=>{let s="";i++;while(i){const m=(i-1)%26;s=String.fromCharCode(65+m)+s;i=(i-1-m)/26}return s};
+function sheetXml(header,rowGen){let o=['<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'];
+ o.push('<row r="1">'+header.map((h,i)=>`<c r="${colL(i)}1" t="inlineStr"><is><t>${esc(h)}</t></is></c>`).join("")+"</row>");
+ let r=2;for(const row of rowGen){o.push(`<row r="${r}">`+row.map((v,i)=>{
+  if(typeof v==="number"&&isNaN(v))return"";if(i===0&&row.timeCell)return`<c r="${colL(i)}${r}" s="1"><v>${v}</v></c>`;
+  return typeof v==="string"?`<c r="${colL(i)}${r}" t="inlineStr"><is><t>${esc(v)}</t></is></c>`:`<c r="${colL(i)}${r}"><v>${v}</v></c>`}).join("")+"</row>");r++}
+ o.push("</sheetData></worksheet>");return o.join("")}
+function* timed(fl,C){for(const[t,v]of rows(fl,C)){const a=[serial(t),...v];a.timeCell=1;yield a}}
+function* stats(fl,C){for(const c of C){let n=0,s=0,s2=0,mn=Infinity,mx=-Infinity;
+ for(const f of fl){const a=f.data[c];if(a)for(const v of a)if(!isNaN(v)){n++;s+=v;s2+=v*v;if(v<mn)mn=v;if(v>mx)mx=v}}
+ const m=n?s/n:NaN;yield[c,n,n?mn:NaN,n?mx:NaN,m,n>1?Math.sqrt(Math.max(0,(s2-n*m*m)/(n-1))):NaN]}}
+const crcT=(()=>{const t=[];for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0}return t})();
+const crc=u=>{let c=~0;for(let i=0;i<u.length;i++)c=crcT[(c^u[i])&255]^(c>>>8);return(~c)>>>0};
+function zip(entries){const te=new TextEncoder(),parts=[],cd=[];let off=0;
+ for(const[name,txt]of entries){const nb=te.encode(name),d=te.encode(txt),c=crc(d);
+  const h=new DataView(new ArrayBuffer(30));h.setUint32(0,0x04034b50,true);h.setUint16(4,20,true);h.setUint32(14,c,true);h.setUint32(18,d.length,true);h.setUint32(22,d.length,true);h.setUint16(26,nb.length,true);
+  parts.push(h.buffer,nb,d);
+  const e=new DataView(new ArrayBuffer(46));e.setUint32(0,0x02014b50,true);e.setUint16(4,20,true);e.setUint16(6,20,true);e.setUint32(16,c,true);e.setUint32(20,d.length,true);e.setUint32(24,d.length,true);e.setUint16(28,nb.length,true);e.setUint32(42,off,true);
+  cd.push(e.buffer,nb);off+=30+nb.length+d.length}
+ const cl=cd.reduce((s,b)=>s+b.byteLength,0),z=new DataView(new ArrayBuffer(22));
+ z.setUint32(0,0x06054b50,true);z.setUint16(8,entries.length,true);z.setUint16(10,entries.length,true);z.setUint32(12,cl,true);z.setUint32(16,off,true);
+ return new Blob([...parts,...cd,z.buffer],{type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"})}
+function xlsx(sheets){const N=sheets.length,X='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+ const ct=X+'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'+sheets.map((s,i)=>`<Override PartName="/xl/worksheets/sheet${i+1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("")+"</Types>";
+ const rel=X+'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>';
+ const wb=X+'<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'+sheets.map((s,i)=>`<sheet name="${esc(s[0])}" sheetId="${i+1}" r:id="rId${i+1}"/>`).join("")+"</sheets></workbook>";
+ const wr=X+'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'+sheets.map((s,i)=>`<Relationship Id="rId${i+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i+1}.xml"/>`).join("")+`<Relationship Id="rId${N+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`;
+ const st=X+'<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy\\-mm\\-dd\\ hh:mm:ss"/></numFmts><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs></styleSheet>';
+ return zip([["[Content_Types].xml",ct],["_rels/.rels",rel],["xl/workbook.xml",wb],["xl/_rels/workbook.xml.rels",wr],["xl/styles.xml",st],...sheets.map((s,i)=>[`xl/worksheets/sheet${i+1}.xml`,s[1]])])}
+function exportData(){
+ const C=cols();if(!files.length||!C.length)return alert("Load files and select channels first.");
+ const merge=$("mode").value==="m",excel=$("fmt").value==="x";
+ $("msg").textContent="Exporting...";
+ setTimeout(async()=>{try{
+  const G=sets(C,merge),rowsN=Math.max(...G.map(x=>x.reduce((s,f)=>s+f.n,0)));
+  if(excel&&rowsN>1048575){$("msg").textContent="";return alert("Too many rows for Excel. Choose CSV, a longer sampling interval, or keep files separate.")}
+  if(!excel){if(merge)await dl(new Blob([csvOf(G[0],C)],{type:"text/csv"}),"iba_export.csv");
+   else for(let i=0;i<files.length;i++)await dl(new Blob([csvOf(G[i],C)],{type:"text/csv"}),files[i].name.replace(/\.dat$/i,"")+".csv")}
+  else{const H=["Time",...C],sh=[],used=new Set(["Channels"]);
+   if(merge)sh.push(["Data",sheetXml(H,timed(G[0],C))]);
+   else files.forEach((f,i)=>{let b=f.name.replace(/\.dat$/i,"").replace(/[\[\]:*?\/\\]/g,"_").slice(0,31)||"Sheet",n=b,k=1;
+    while(used.has(n)){n=b.slice(0,28)+"_"+k++}used.add(n);sh.push([n,sheetXml(H,timed(G[i],C))])});
+   sh.push(["Channels",sheetXml(["Channel","Count","Min","Max","Mean","Std"],stats(G.flat(),C))]);
+   await dl(xlsx(sh),"iba_export.xlsx")}
+  $("msg").textContent="Export complete."}catch(e){$("msg").textContent="";alert("Export failed: "+e.message)}},30)}
+$("exp").onclick=exportData;
+</script></body></html>
